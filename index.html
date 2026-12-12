@@ -39,6 +39,8 @@ h1{margin:0 0 8px;font-family:"Noto Serif TC",serif;font-size:clamp(29px,5vw,46p
 .map-box.gmap-on{cursor:default}
 .map-box.gmap-on #gmap{opacity:1;pointer-events:auto}
 .map-box.gmap-on .tile-layer,.map-box.gmap-on .pin-layer,.map-box.gmap-on .label-layer,.map-box.gmap-on .map-ctrl,.map-box.gmap-on .map-attr,.map-box.gmap-on .tile-warn{display:none}
+.g-labels{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:6;display:none}
+.map-box.gmap-on .g-labels{display:block}
 .g-info{font-family:"Noto Sans TC",system-ui,sans-serif;color:#1c2420;max-width:240px}
 .g-info b{font-size:15px;line-height:1.4}
 .g-info span{display:block;margin-top:2px;font-size:12.5px;color:#5d6a62;line-height:1.5}
@@ -183,16 +185,76 @@ const view={lat:25.04,lng:121.54,zoom:11.5};
    the self-contained OSM map below stays as automatic fallback. */
 const GMAPS_KEY="AIzaSyCe9kPONrn2_nXUPGwP12T9dVCOBWy2D5Q";
 let gmap=null,gMarkers=null,gInfo=null,gActive=false,gFailed=false,gLoadStarted=false,gTimer=null,gRetried=false;
+let gOverlay=null,gLabelRaf=0;
 function setBasemapNote(t){const n=$("basemap-note");if(n)n.textContent=t}
 function gPinIcon(sel){return{path:google.maps.SymbolPath.CIRCLE,scale:sel?11:7,
  fillColor:sel?"#c81e3a":"#c8541e",fillOpacity:1,strokeColor:"#ffffff",strokeWeight:2}}
 function syncGoogleMarkers(){
  if(!gmap||!gMarkers)return;
  const vis=new Set(visiblePins.map(p=>p.id));
- gMarkers.forEach((m,id)=>{const show=vis.has(id);
+ /* Viewport culling: only markers inside the current bounds (plus a
+    margin so panning does not pop) stay attached to the map. Keeping
+    all 788 markers attached makes zoom/pan lag on mobile. */
+ let bounds=null;
+ try{bounds=gmap.getBounds()}catch(err){}
+ let ne=null,sw=null;
+ if(bounds){ne=bounds.getNorthEast();sw=bounds.getSouthWest();
+  const latPad=(ne.lat()-sw.lat())*0.35,lngPad=(ne.lng()-sw.lng())*0.35;
+  ne={lat:ne.lat()+latPad,lng:ne.lng()+lngPad};
+  sw={lat:sw.lat()-latPad,lng:sw.lng()-lngPad}}
+ gMarkers.forEach((m,id)=>{const p=pins[id];
+  const inView=!bounds||(p.lat>=sw.lat&&p.lat<=ne.lat&&p.lng>=sw.lng&&p.lng<=ne.lng);
+  const show=vis.has(id)&&(inView||id===selectedPin);
   if(m.__vis!==show){m.__vis=show;m.setMap(show?gmap:null)}});
  if(selectedPin>=0&&gMarkers[selectedPin])gMarkers[selectedPin].setIcon(gPinIcon(true));
  if(gInfo&&(selectedPin<0||!vis.has(selectedPin)))gInfo.close();
+ scheduleGoogleLabels();
+}
+/* Restaurant name labels on a single canvas overlay (no per-label DOM):
+   shown at street level (zoom >= 14), collision-hidden, capped. */
+function scheduleGoogleLabels(){
+ if(gLabelRaf)return;
+ gLabelRaf=requestAnimationFrame(()=>{gLabelRaf=0;drawGoogleLabels()});
+}
+function drawGoogleLabels(){
+ const cv=$("g-labels");if(!cv)return;
+ const el=$("map"),w=el.clientWidth,h=el.clientHeight;
+ const dpr=Math.min(window.devicePixelRatio||1,2);
+ if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){
+  cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
+ const ctx=cv.getContext("2d");
+ ctx.setTransform(dpr,0,0,dpr,0,0);
+ ctx.clearRect(0,0,w,h);
+ if(!gActive||!gmap||!gOverlay)return;
+ const zoom=gmap.getZoom()||0;
+ if(zoom<14)return;
+ const proj=gOverlay.getProjection();if(!proj)return;
+ const bounds=gmap.getBounds();if(!bounds)return;
+ const cands=visiblePins.filter(p=>bounds.contains({lat:p.lat,lng:p.lng}));
+ cands.sort((a,b)=>(b.id===selectedPin)-(a.id===selectedPin)||
+  b.names.length-a.names.length);
+ ctx.font="700 12.5px \"Noto Sans TC\",system-ui,sans-serif";
+ ctx.textAlign="center";ctx.textBaseline="bottom";
+ ctx.lineJoin="round";
+ const placed=[];let drawn=0;
+ for(const p of cands){
+  if(drawn>=80)break;
+  const pt=proj.fromLatLngToContainerPixel(new google.maps.LatLng(p.lat,p.lng));
+  if(!pt||pt.x<-40||pt.x>w+40||pt.y<-20||pt.y>h+20)continue;
+  const label=p.label.length>16?p.label.slice(0,15)+"…":p.label;
+  const tw=ctx.measureText(label).width;
+  const x=clamp(pt.x,tw/2+4,w-tw/2-4),y=pt.y-12;
+  const rect={x1:x-tw/2-3,y1:y-16,x2:x+tw/2+3,y2:y+3};
+  let clash=false;
+  for(const r of placed){
+   if(rect.x1<r.x2&&rect.x2>r.x1&&rect.y1<r.y2&&rect.y2>r.y1){clash=true;break}}
+  if(clash&&p.id!==selectedPin)continue;
+  placed.push(rect);drawn++;
+  ctx.strokeStyle="rgba(255,255,255,.95)";ctx.lineWidth=3.5;
+  ctx.strokeText(label,x,y);
+  ctx.fillStyle=p.id===selectedPin?"#c81e3a":"#1c2420";
+  ctx.fillText(label,x,y);
+ }
 }
 function openGoogleInfo(pinId){
  if(!gActive||!gInfo||!gMarkers||!gMarkers[pinId])return;
@@ -207,7 +269,8 @@ function fallbackToOSM(reason){
  setBasemapNote("Google 地圖載入失敗（"+(reason||"未知原因")+"），已改用 OpenStreetMap 底圖");
  if(gmap){try{const c=gmap.getCenter();
   if(c){view.lat=c.lat();view.lng=c.lng();view.zoom=gmap.getZoom()||view.zoom}}catch(err){}}
- gActive=false;gmap=null;gMarkers=null;gInfo=null;
+ gActive=false;gmap=null;gMarkers=null;gInfo=null;gOverlay=null;
+ const cv=$("g-labels");if(cv)cv.getContext("2d").clearRect(0,0,cv.width,cv.height);
  const el=$("map");el.classList.remove("gmap-on");
  const g=$("gmap");if(g)g.innerHTML="";
  renderMap();
@@ -224,6 +287,7 @@ function activateGoogleMap(){
  $("map").classList.add("gmap-on");
  google.maps.event.trigger(gmap,"resize");
  gmap.setCenter({lat:view.lat,lng:view.lng});
+ syncGoogleMarkers();scheduleGoogleLabels();
  if(selectedPin>=0)openGoogleInfo(selectedPin);
 }
 function initGoogleMap(){
@@ -241,9 +305,16 @@ function initGoogleMap(){
    m.__vis=false;
    m.addListener("click",()=>selectPin(p.id,{fly:false,scrollDetail:true}));
    return m});
+  gOverlay=new google.maps.OverlayView();
+  gOverlay.onAdd=function(){};gOverlay.draw=function(){};gOverlay.onRemove=function(){};
+  gOverlay.setMap(gmap);
   gmap.addListener("idle",()=>{if(!gActive)return;
    const c=gmap.getCenter();if(c){view.lat=c.lat();view.lng=c.lng()}
-   view.zoom=gmap.getZoom()||view.zoom});
+   view.zoom=gmap.getZoom()||view.zoom;
+   syncGoogleMarkers()});
+  /* Labels follow pan/zoom via rAF-throttled canvas redraw;
+     marker attach/detach only happens on idle (above). */
+  gmap.addListener("bounds_changed",()=>{if(gActive)scheduleGoogleLabels()});
   /* Only swap away from the OSM map once Google tiles really load;
      an auth/key failure fires gm_authFailure first and we stay on OSM. */
   google.maps.event.addListenerOnce(gmap,"tilesloaded",activateGoogleMap);
@@ -284,7 +355,7 @@ function pxToLatLng(x,y,zoom){const size=256*Math.pow(2,zoom);
 function initMap(){
  if(mapReady)return;mapReady=true;
  const el=$("map");
- el.innerHTML='<div id="gmap"></div><div class="tile-layer"></div><div class="pin-layer"></div><div class="label-layer"></div>'+
+ el.innerHTML='<div id="gmap"></div><canvas class="g-labels" id="g-labels"></canvas><div class="tile-layer"></div><div class="pin-layer"></div><div class="label-layer"></div>'+
   '<div class="map-ctrl"><button type="button" id="zoom-in" aria-label="放大地圖">＋</button>'+
   '<button type="button" id="zoom-out" aria-label="縮小地圖">－</button></div>'+
   '<div class="tile-warn" id="tile-warn" hidden>底圖載入失敗，圖釘仍可點擊；請檢查網路後重新整理。</div>'+
@@ -373,6 +444,7 @@ function flyTo(lat,lng,zoom){
 }
 function buildPins(){
  syncGoogleMarkers();
+ if(gActive){pinLayer.innerHTML="";pinEls=[];return}
  pinLayer.innerHTML="";pinEls=visiblePins.map(p=>{
   const b=document.createElement("button");b.type="button";b.className="pin";
   b.dataset.id=p.id;b.tabIndex=-1;b.setAttribute("aria-label",p.label);b.title=p.label;
@@ -435,8 +507,9 @@ function selectPin(pinId,opts){
  const prevPin=selectedPin;selectedPin=pinId;
  if(gActive&&gMarkers){
   if(prevPin>=0&&prevPin!==pinId&&gMarkers[prevPin])gMarkers[prevPin].setIcon(gPinIcon(false));
-  if(gMarkers[pinId])gMarkers[pinId].setIcon(gPinIcon(true));
-  openGoogleInfo(pinId);
+  if(gMarkers[pinId]){if(!gMarkers[pinId].__vis){gMarkers[pinId].__vis=true;gMarkers[pinId].setMap(gmap)}
+   gMarkers[pinId].setIcon(gPinIcon(true))}
+  openGoogleInfo(pinId);scheduleGoogleLabels();
  }
  if(opts.item!=null)selectedItem=opts.item;
  renderDetail(opts.pickItem);
