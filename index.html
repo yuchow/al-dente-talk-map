@@ -40,7 +40,8 @@ h1{margin:0 0 8px;font-family:"Noto Serif TC",serif;font-size:clamp(29px,5vw,46p
 .map-box.gmap-on #gmap{opacity:1;pointer-events:auto}
 .map-box.gmap-on .tile-layer,.map-box.gmap-on .pin-layer,.map-box.gmap-on .label-layer,.map-box.gmap-on .map-ctrl,.map-box.gmap-on .map-attr,.map-box.gmap-on .tile-warn{display:none}
 .g-labels{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:6;display:none}
-.map-box.gmap-on .g-labels{display:block}
+.g-pins{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:5;display:none}
+.map-box.gmap-on .g-labels,.map-box.gmap-on .g-pins{display:block}
 .g-info{font-family:"Noto Sans TC",system-ui,sans-serif;color:#1c2420;max-width:240px}
 .g-info b{font-size:15px;line-height:1.4}
 .g-info span{display:block;margin-top:2px;font-size:12.5px;color:#5d6a62;line-height:1.5}
@@ -185,7 +186,7 @@ const view={lat:25.04,lng:121.54,zoom:11.5};
    the self-contained OSM map below stays as automatic fallback. */
 const GMAPS_KEY="AIzaSyCe9kPONrn2_nXUPGwP12T9dVCOBWy2D5Q";
 let gmap=null,gMarkers=null,gInfo=null,gActive=false,gFailed=false,gLoadStarted=false,gTimer=null,gRetried=false;
-let gOverlay=null,gLabelRaf=0;
+let gOverlay=null,gLabelRaf=0,gCanvasPins=false;
 function setBasemapNote(t){const n=$("basemap-note");if(n)n.textContent=t}
 function gPinIcon(sel){return{path:google.maps.SymbolPath.CIRCLE,scale:sel?11:7,
  fillColor:sel?"#c81e3a":"#c8541e",fillOpacity:1,strokeColor:"#ffffff",strokeWeight:2}}
@@ -202,10 +203,24 @@ function syncGoogleMarkers(){
   const latPad=(ne.lat()-sw.lat())*0.35,lngPad=(ne.lng()-sw.lng())*0.35;
   ne={lat:ne.lat()+latPad,lng:ne.lng()+lngPad};
   sw={lat:sw.lat()-latPad,lng:sw.lng()-lngPad}}
+ /* Low zoom / dense view (e.g. whole-Taipei panorama, 626 pins):
+    hundreds of Google markers make pan/zoom lag, so draw the dots on
+    one canvas instead (drawGooglePins) and detach the markers.
+    Hysteresis avoids flip-flopping at the boundary. */
+ const zoom=gmap.getZoom()||0;
+ let inCount=0;
+ if(bounds)for(const p of visiblePins)
+  if(p.lat>=sw.lat&&p.lat<=ne.lat&&p.lng>=sw.lng&&p.lng<=ne.lng)inCount++;
+ gCanvasPins=gCanvasPins?(zoom<13.5&&inCount>160):(zoom<12.8||inCount>220);
  gMarkers.forEach((m,id)=>{const p=pins[id];
   const inView=!bounds||(p.lat>=sw.lat&&p.lat<=ne.lat&&p.lng>=sw.lng&&p.lng<=ne.lng);
-  const show=vis.has(id)&&(inView||id===selectedPin);
-  if(m.__vis!==show){m.__vis=show;m.setMap(show?gmap:null)}});
+  /* In canvas mode only the selected marker stays attached (invisible,
+     as the InfoWindow anchor); the canvas draws every dot. */
+  const show=gCanvasPins?id===selectedPin&&vis.has(id)
+   :vis.has(id)&&(inView||id===selectedPin);
+  if(m.__vis!==show){m.__vis=show;m.setMap(show?gmap:null)}
+  const hide=gCanvasPins&&id===selectedPin;
+  if(m.__hide!==hide){m.__hide=hide;m.setVisible(!hide)}});
  if(selectedPin>=0&&gMarkers[selectedPin])gMarkers[selectedPin].setIcon(gPinIcon(true));
  if(gInfo&&(selectedPin<0||!vis.has(selectedPin)))gInfo.close();
  scheduleGoogleLabels();
@@ -214,7 +229,29 @@ function syncGoogleMarkers(){
    shown at street level (zoom >= 14), collision-hidden, capped. */
 function scheduleGoogleLabels(){
  if(gLabelRaf)return;
- gLabelRaf=requestAnimationFrame(()=>{gLabelRaf=0;drawGoogleLabels()});
+ gLabelRaf=requestAnimationFrame(()=>{gLabelRaf=0;drawGooglePins();drawGoogleLabels()});
+}
+/* Canvas pin layer for low-zoom dense views: same orange dots with
+   white stroke as the markers, one canvas, redrawn on pan/zoom. */
+function drawGooglePins(){
+ const cv=$("g-pins");if(!cv)return;
+ const el=$("map"),w=el.clientWidth,h=el.clientHeight;
+ const dpr=Math.min(window.devicePixelRatio||1,2);
+ if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){
+  cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
+ const ctx=cv.getContext("2d");
+ ctx.setTransform(dpr,0,0,dpr,0,0);
+ ctx.clearRect(0,0,w,h);
+ if(!gActive||!gmap||!gOverlay||!gCanvasPins)return;
+ const proj=gOverlay.getProjection();if(!proj)return;
+ ctx.lineWidth=2;ctx.strokeStyle="#ffffff";
+ for(const p of visiblePins){
+  const pt=proj.fromLatLngToContainerPixel(new google.maps.LatLng(p.lat,p.lng));
+  if(!pt||pt.x<-14||pt.x>w+14||pt.y<-14||pt.y>h+14)continue;
+  const sel=p.id===selectedPin;
+  ctx.beginPath();ctx.arc(pt.x,pt.y,sel?11:7,0,Math.PI*2);
+  ctx.fillStyle=sel?"#c81e3a":"#c8541e";ctx.fill();ctx.stroke();
+ }
 }
 function drawGoogleLabels(){
  const cv=$("g-labels");if(!cv)return;
@@ -270,7 +307,9 @@ function fallbackToOSM(reason){
  if(gmap){try{const c=gmap.getCenter();
   if(c){view.lat=c.lat();view.lng=c.lng();view.zoom=gmap.getZoom()||view.zoom}}catch(err){}}
  gActive=false;gmap=null;gMarkers=null;gInfo=null;gOverlay=null;
- const cv=$("g-labels");if(cv)cv.getContext("2d").clearRect(0,0,cv.width,cv.height);
+ gCanvasPins=false;
+ ["g-labels","g-pins"].forEach(id=>{const cv=$(id);
+  if(cv)cv.getContext("2d").clearRect(0,0,cv.width,cv.height)});
  const el=$("map");el.classList.remove("gmap-on");
  const g=$("gmap");if(g)g.innerHTML="";
  renderMap();
@@ -315,6 +354,24 @@ function initGoogleMap(){
   /* Labels follow pan/zoom via rAF-throttled canvas redraw;
      marker attach/detach only happens on idle (above). */
   gmap.addListener("bounds_changed",()=>{if(gActive)scheduleGoogleLabels()});
+  /* Switch to canvas pins as soon as zoom drops into the dense range
+     (not only on idle) so the zoom-out gesture itself stays smooth;
+     switch back when zooming in past the hysteresis band. */
+  gmap.addListener("zoom_changed",()=>{if(!gActive)return;
+   const z=gmap.getZoom()||0;
+   if((!gCanvasPins&&z<12.8)||(gCanvasPins&&z>=13.5))syncGoogleMarkers();
+   else scheduleGoogleLabels()});
+  /* Canvas-mode pin clicks: nearest visible dot within 16px wins. */
+  gmap.addListener("click",e=>{if(!gActive||!gCanvasPins||!gOverlay||!e.latLng)return;
+   const proj=gOverlay.getProjection();if(!proj)return;
+   const c=proj.fromLatLngToContainerPixel(e.latLng);if(!c)return;
+   let best=-1,bestD=16*16;
+   for(const p of visiblePins){
+    const pt=proj.fromLatLngToContainerPixel(new google.maps.LatLng(p.lat,p.lng));
+    if(!pt)continue;
+    const d=(pt.x-c.x)*(pt.x-c.x)+(pt.y-c.y)*(pt.y-c.y);
+    if(d<bestD){bestD=d;best=p.id}}
+   if(best>=0)selectPin(best,{fly:false,scrollDetail:true})});
   /* Only swap away from the OSM map once Google tiles really load;
      an auth/key failure fires gm_authFailure first and we stay on OSM. */
   google.maps.event.addListenerOnce(gmap,"tilesloaded",activateGoogleMap);
@@ -355,7 +412,7 @@ function pxToLatLng(x,y,zoom){const size=256*Math.pow(2,zoom);
 function initMap(){
  if(mapReady)return;mapReady=true;
  const el=$("map");
- el.innerHTML='<div id="gmap"></div><canvas class="g-labels" id="g-labels"></canvas><div class="tile-layer"></div><div class="pin-layer"></div><div class="label-layer"></div>'+
+ el.innerHTML='<div id="gmap"></div><canvas class="g-pins" id="g-pins"></canvas><canvas class="g-labels" id="g-labels"></canvas><div class="tile-layer"></div><div class="pin-layer"></div><div class="label-layer"></div>'+
   '<div class="map-ctrl"><button type="button" id="zoom-in" aria-label="放大地圖">＋</button>'+
   '<button type="button" id="zoom-out" aria-label="縮小地圖">－</button></div>'+
   '<div class="tile-warn" id="tile-warn" hidden>底圖載入失敗，圖釘仍可點擊；請檢查網路後重新整理。</div>'+
